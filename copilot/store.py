@@ -41,6 +41,20 @@ _REFUND_REASONS_BY_CATEGORY: dict[str, frozenset[str]] = {
 }
 _FRESH_REFUND_MAX_DAYS = 1
 _OTHER_REFUND_MAX_DAYS = 7
+_TICKET_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "order_status",
+        "refund",
+        "delivery_problem",
+        "product_question",
+        "complaint",
+        "other",
+    }
+)
+_TICKET_PRIORITIES: frozenset[str] = frozenset(
+    {"low", "normal", "high", "urgent"}
+)
+_TICKET_SUMMARY_MAX_LENGTH = 200
 
 
 def _load_json(path: Path) -> list[dict[str, Any]]:
@@ -280,6 +294,44 @@ class Store:
             "refund_id": refund_id,
             "amount": decision["amount"],
         }
+
+    def create_ticket(
+        self,
+        summary: str,
+        category: str,
+        priority: str,
+        order_id: str | None = None,
+    ) -> dict[str, object]:
+        """Create a validated support ticket and return its ticket ID."""
+        if not 1 <= len(summary) <= _TICKET_SUMMARY_MAX_LENGTH:
+            return {
+                "ok": False,
+                "error": "Ticket summary must be 1 to 200 characters.",
+            }
+        if category not in _TICKET_CATEGORIES:
+            return {"ok": False, "error": "Invalid ticket category."}
+        if priority not in _TICKET_PRIORITIES:
+            return {"ok": False, "error": "Invalid ticket priority."}
+        normalized_order_id: str | None = None
+        if order_id is not None:
+            normalized_order_id = normalize_order_id(order_id)
+            if normalized_order_id is None or not any(
+                order["order_id"] == normalized_order_id
+                for order in self._orders
+            ):
+                return {"ok": False, "error": "Order not found."}
+        ticket_id = f"T-{self._next_ticket_number:04d}"
+        self._tickets.append(
+            {
+                "ticket_id": ticket_id,
+                "summary": summary,
+                "category": category,
+                "priority": priority,
+                "order_id": normalized_order_id,
+            }
+        )
+        self._next_ticket_number += 1
+        return {"ok": True, "ticket_id": ticket_id}
 
     def list_tickets(self) -> list[dict[str, Any]]:
         """Return defensive copies of all stored tickets."""
