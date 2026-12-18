@@ -10,6 +10,34 @@ from copilot.safety import mask_pii
 _ORDER_ID_PATTERN = re.compile(
     r"#?qb[ -]?(?P<number>[0-9]{4})", re.IGNORECASE
 )
+_ALLOWED_REFUND_REASONS: frozenset[str] = frozenset(
+    {
+        "damaged",
+        "wrong_item",
+        "missing",
+        "expired",
+        "not_working",
+        "changed_mind",
+    }
+)
+_REFUND_REASONS_BY_CATEGORY: dict[str, frozenset[str]] = {
+    "fresh": frozenset({"damaged", "wrong_item", "missing", "expired"}),
+    "grocery": frozenset(
+        {
+            "damaged",
+            "wrong_item",
+            "missing",
+            "expired",
+            "changed_mind",
+        }
+    ),
+    "household": frozenset(
+        {"damaged", "wrong_item", "missing", "changed_mind"}
+    ),
+    "electronics": frozenset(
+        {"damaged", "wrong_item", "missing", "not_working"}
+    ),
+}
 
 
 def _load_json(path: Path) -> list[dict[str, Any]]:
@@ -22,6 +50,11 @@ def _mask_phone(phone: str) -> str:
     """Mask a phone number to the first four and last two digits."""
     digits = re.sub(r"\D", "", phone)
     return f"{digits[:4]}-*****{digits[-2:]}"
+
+
+def _normalize_reason(reason: str) -> str:
+    """Normalize a refund reason to lowercase underscores."""
+    return reason.lower().replace(" ", "_").replace("-", "_")
 
 
 def normalize_order_id(text: str) -> str | None:
@@ -117,6 +150,85 @@ class Store:
                 if len(results) == 5:
                     break
         return copy.deepcopy(results)
+
+    def check_refund(
+        self, order_id: str, sku: str, reason: str
+    ) -> dict[str, object]:
+        """Return refund eligibility, amount and message without mutation."""
+        decision = self._evaluate_refund(order_id, sku, reason)
+        return {
+            "eligible": decision["eligible"],
+            "amount": decision["amount"],
+            "message": decision["message"],
+        }
+
+    def _evaluate_refund(
+        self, order_id: str, sku: str, reason: str
+    ) -> dict[str, Any]:
+        normalized_order_id = normalize_order_id(order_id)
+        normalized_reason = _normalize_reason(reason)
+        canonical_sku: str | None = None
+
+        def result(
+            eligible: bool, amount: int, message: str
+        ) -> dict[str, Any]:
+            return {
+                "eligible": eligible,
+                "amount": amount,
+                "message": message,
+                "order_id": normalized_order_id,
+                "sku": canonical_sku,
+                "reason": normalized_reason,
+            }
+
+        if normalized_order_id is None:
+            return result(False, 0, "Order not found.")
+        order = next(
+            (
+                candidate
+                for candidate in self._orders
+                if candidate["order_id"] == normalized_order_id
+            ),
+            None,
+        )
+        if order is None:
+            return result(False, 0, "Order not found.")
+        if order["status"] != "delivered":
+            return result(False, 0, "Order is not delivered.")
+        item = next(
+            (
+                candidate
+                for candidate in order["items"]
+                if candidate["sku"].lower() == sku.lower()
+            ),
+            None,
+        )
+        if item is None:
+            return result(False, 0, "Item is not in this order.")
+        canonical_sku = item["sku"]
+        if normalized_reason not in _ALLOWED_REFUND_REASONS:
+            return result(False, 0, "Refund reason is not allowed.")
+        product = next(
+            (
+                candidate
+                for candidate in self._products
+                if candidate["sku"] == canonical_sku
+            ),
+            None,
+        )
+        if product is None:
+            return result(False, 0, "Product not found.")
+        allowed_reasons = _REFUND_REASONS_BY_CATEGORY.get(
+            product["category"], frozenset()
+        )
+        if normalized_reason not in allowed_reasons:
+            return result(
+                False,
+                0,
+                "Refund reason does not match the product category.",
+            )
+        amount = item["qty"] * item["price"]
+        return result(True, amount, "Refund is eligible.")
 
     def list_tickets(self) -> list[dict[str, Any]]:
         """Return defensive copies of all stored tickets."""
