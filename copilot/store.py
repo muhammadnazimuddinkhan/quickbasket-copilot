@@ -1,6 +1,7 @@
 import copy
 import json
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,8 @@ _REFUND_REASONS_BY_CATEGORY: dict[str, frozenset[str]] = {
         {"damaged", "wrong_item", "missing", "not_working"}
     ),
 }
+_FRESH_REFUND_MAX_DAYS = 1
+_OTHER_REFUND_MAX_DAYS = 7
 
 
 def _load_json(path: Path) -> list[dict[str, Any]]:
@@ -226,6 +229,30 @@ class Store:
                 False,
                 0,
                 "Refund reason does not match the product category.",
+            )
+        already_refunded = any(
+            refund["order_id"] == normalized_order_id
+            and refund["sku"] == canonical_sku
+            for refund in self._refunds
+        )
+        if already_refunded:
+            return result(False, 0, "This item line was already refunded.")
+        if order["delivered_on"] is None:
+            return result(False, 0, "Order has no delivery date.")
+        delivered_on = date.fromisoformat(order["delivered_on"])
+        elapsed_days = (
+            date.fromisoformat(self._today) - delivered_on
+        ).days
+        max_days = (
+            _FRESH_REFUND_MAX_DAYS
+            if product["category"] == "fresh"
+            else _OTHER_REFUND_MAX_DAYS
+        )
+        if elapsed_days < 0 or elapsed_days > max_days:
+            return result(
+                False,
+                0,
+                "Refund request is outside the permitted time window.",
             )
         amount = item["qty"] * item["price"]
         return result(True, amount, "Refund is eligible.")
