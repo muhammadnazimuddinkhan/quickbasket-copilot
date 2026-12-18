@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from copilot.config import store_today
+from copilot.safety import mask_pii
 
 _ORDER_ID_PATTERN = re.compile(
     r"#?qb[ -]?(?P<number>[0-9]{4})", re.IGNORECASE
@@ -15,6 +16,12 @@ def _load_json(path: Path) -> list[dict[str, Any]]:
     with path.open("r", encoding="utf-8") as handle:
         data: list[dict[str, Any]] = json.load(handle)
     return data
+
+
+def _mask_phone(phone: str) -> str:
+    """Mask a phone number to the first four and last two digits."""
+    digits = re.sub(r"\D", "", phone)
+    return f"{digits[:4]}-*****{digits[-2:]}"
 
 
 def normalize_order_id(text: str) -> str | None:
@@ -44,6 +51,48 @@ class Store:
         self._refunds: list[dict[str, Any]] = []
         self._next_ticket_number: int = 1
         self._next_refund_number: int = 1
+
+    def get_order(self, order_id: str) -> dict[str, Any] | None:
+        """Return the formatted order for an order ID, or None."""
+        normalized = normalize_order_id(order_id)
+        if normalized is None:
+            return None
+        for order in self._orders:
+            if order["order_id"] == normalized:
+                return copy.deepcopy(self._format_order(order))
+        return None
+
+    def _format_item(self, item: dict[str, Any]) -> dict[str, Any]:
+        product = next(
+            product
+            for product in self._products
+            if product["sku"] == item["sku"]
+        )
+        return {
+            "sku": item["sku"],
+            "name": product["name"],
+            "category": product["category"],
+            "qty": item["qty"],
+            "price": item["price"],
+            "line_total": item["qty"] * item["price"],
+        }
+
+    def _format_order(self, order: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "order_id": order["order_id"],
+            "customer_name": order["customer_name"],
+            "phone": _mask_phone(order["phone"]),
+            "area": order["area"],
+            "note": mask_pii(order["note"]),
+            "status": order["status"],
+            "placed_on": order["placed_on"],
+            "delivered_on": order["delivered_on"],
+            "items": [
+                self._format_item(item) for item in order["items"]
+            ],
+            "delivery_fee": order["delivery_fee"],
+            "total": order["total"],
+        }
 
     def list_tickets(self) -> list[dict[str, Any]]:
         """Return defensive copies of all stored tickets."""
