@@ -94,6 +94,30 @@ class Store:
             "total": order["total"],
         }
 
+    def find_products(self, query: str) -> list[dict[str, Any]]:
+        """Return up to five products matching query by name or SKU."""
+        if not query:
+            return []
+        needle = query.lower()
+        results: list[dict[str, Any]] = []
+        for product in self._products:
+            if (
+                needle in product["name"].lower()
+                or needle in product["sku"].lower()
+            ):
+                results.append(
+                    {
+                        "sku": product["sku"],
+                        "name": product["name"],
+                        "category": product["category"],
+                        "price": product["price"],
+                        "in_stock": product["in_stock"],
+                    }
+                )
+                if len(results) == 5:
+                    break
+        return copy.deepcopy(results)
+
     def list_tickets(self) -> list[dict[str, Any]]:
         """Return defensive copies of all stored tickets."""
         return copy.deepcopy(self._tickets)
