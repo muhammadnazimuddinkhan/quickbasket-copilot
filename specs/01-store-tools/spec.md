@@ -1,8 +1,8 @@
 # Spec: Store Tools
 
 - Feature: 01 Store Tools
-- Status: Checked
-<!-- Draft = being written. Checked = you checked it against the brief. Done = merged. -->
+- Status: Done
+<!-- Draft = being written. Checked = checked against the brief. Done = final implementation and verification complete for submission; PR creation and merge remain separate pending steps. -->
 
 > A spec says WHAT and WHY. Do not write code, file names or libraries here.
 
@@ -298,3 +298,4 @@ Unless explicitly stated otherwise, independent refund acceptance scenarios each
 - v2 (2026-12-18): revised for Feature 1 covering R1-R18 with corrected phone masking (first 4 and last 2 digits, five-asterisk mask), phone examples verified, delivery-note sanitizing on lookup, all four personal-data label formats including each phone sub-pattern, five-result limit verified with six matching products (`F-`), complete refund scenarios with definite outcomes, full R10 reason-category matrix across every category, corrected electronics day-7/day-8 cases using a valid reason, eligibility-versus-issuance distinction, per-store refund and ticket numbering, restored empty-summary and non-existent-order ticket rejections, all allowed categories and priorities, independent-store numbering, no invented error text, and all values checked against the provided data.
 - v3 (2026-12-18): final consistency pass; unanswered points recorded separately in Section 7.
 - v4 (2026-12-18): added dash-grouped card scenario (R5-h), required exactly five R6 results for a six-match query, stated fresh-store and project-date convention for independent refund scenarios, preserved unresolved questions in Section 7, set status to Checked after re-checking against CLIENT-BRIEF.md and TECH-REQUIREMENTS.md.
+- v5 (2026-12-18): final verification and documentation: recorded automated offline test verification (130 passed: 127 Feature 1 and 3 setup tests), confirmed that the original 127 Feature 1 RED tests remain unchanged, recorded the student-confirmed manual in-process verification (6/6 PASS: order lookup; delivery note privacy; electronics refund on day 7; household refund on day 8; fresh product refund on day 2; PII masking), and changed status from Checked to Done for final submission after implementation tasks 1-16 were completed and committed. PR creation, review and merge remain pending separate steps and are not claimed by this entry.
