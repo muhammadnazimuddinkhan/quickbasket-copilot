@@ -257,6 +257,30 @@ class Store:
         amount = item["qty"] * item["price"]
         return result(True, amount, "Refund is eligible.")
 
+    def issue_refund(
+        self, order_id: str, sku: str, reason: str
+    ) -> dict[str, object]:
+        """Issue a refund for an eligible order item line."""
+        decision = self._evaluate_refund(order_id, sku, reason)
+        if not decision["eligible"]:
+            return {"ok": False, "error": decision["message"]}
+        refund_id = f"RF-{self._next_refund_number:04d}"
+        self._refunds.append(
+            {
+                "refund_id": refund_id,
+                "order_id": decision["order_id"],
+                "sku": decision["sku"],
+                "reason": decision["reason"],
+                "amount": decision["amount"],
+            }
+        )
+        self._next_refund_number += 1
+        return {
+            "ok": True,
+            "refund_id": refund_id,
+            "amount": decision["amount"],
+        }
+
     def list_tickets(self) -> list[dict[str, Any]]:
         """Return defensive copies of all stored tickets."""
         return copy.deepcopy(self._tickets)
