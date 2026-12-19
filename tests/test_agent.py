@@ -210,31 +210,80 @@ def test_r24_e_check_refund(tmp_path: Path) -> None:
 
 
 def test_r24_f_issue_refund_fail_closed(tmp_path: Path) -> None:
-    content, store, _, _, log_path, _ = _run_agent_tool(
-        tmp_path,
-        "issue_refund",
-        {"order_id": "QB-1001", "sku": "F-102", "reason": "damaged"},
+    from langgraph.types import Command
+
+    from copilot.agent import build_agent
+
+    store = _store()
+    model = FakeChatModel(
+        responses=[
+            _tool_call(
+                "issue_refund",
+                {"order_id": "QB-1001", "sku": "F-102", "reason": "damaged"},
+            ),
+            "Done.",
+        ]
     )
-    result = json.loads(content)
-
-    assert result["ok"] is False
+    log_path = tmp_path / "copilot.jsonl"
+    agent = build_agent(model, store, log_path=log_path)
+    config = {"configurable": {"thread_id": "t1"}}
+    first = agent.invoke(
+        {"messages": [{"role": "user", "content": "run tool"}]},
+        config=config,
+    )
+    assert first.get("__interrupt__")
     assert store.list_refunds() == []
-    events = _events(log_path)
-    assert not any(event.get("event") == "approval" for event in events)
+    assert not any(
+        event.get("event") == "approval" for event in _events(log_path)
+    )
 
-    direct = store.issue_refund("QB-1001", "F-102", "damaged")
-    assert direct["ok"] is True
-    assert direct["refund_id"] == "RF-0001"
+    agent.invoke(
+        Command(resume={"decisions": [{"type": "approve"}]}),
+        config=config,
+    )
+    refunds = store.list_refunds()
+    assert len(refunds) == 1
+    assert refunds[0]["refund_id"] == "RF-0001"
+    assert any(
+        event.get("event") == "approval"
+        and event.get("decision") == "approve"
+        for event in _events(log_path)
+    )
 
 
 def test_r24_g_issue_refund_ineligible_fail_closed(tmp_path: Path) -> None:
-    content, store, _, _, _, _ = _run_agent_tool(
-        tmp_path,
-        "issue_refund",
-        {"order_id": "QB-1005", "sku": "G-202", "reason": "damaged"},
-    )
+    from langgraph.types import Command
 
-    assert json.loads(content)["ok"] is False
+    from copilot.agent import build_agent
+
+    store = _store()
+    model = FakeChatModel(
+        responses=[
+            _tool_call(
+                "issue_refund",
+                {"order_id": "QB-1005", "sku": "G-202", "reason": "damaged"},
+            ),
+            "Done.",
+        ]
+    )
+    log_path = tmp_path / "copilot.jsonl"
+    agent = build_agent(model, store, log_path=log_path)
+    config = {"configurable": {"thread_id": "t1"}}
+    first = agent.invoke(
+        {"messages": [{"role": "user", "content": "run tool"}]},
+        config=config,
+    )
+    assert first.get("__interrupt__")
+    final = agent.invoke(
+        Command(resume={"decisions": [{"type": "approve"}]}),
+        config=config,
+    )
+    tool_messages = [
+        message
+        for message in final["messages"]
+        if getattr(message, "type", "") == "tool"
+    ]
+    assert json.loads(tool_messages[-1].content)["ok"] is False
     assert store.list_refunds() == []
     direct = store.issue_refund("QB-1001", "F-102", "damaged")
     assert direct.get("refund_id") == "RF-0001"
@@ -739,39 +788,76 @@ def test_r28_f_readonly_empty_is_success(tmp_path: Path) -> None:
 
 
 def test_r28_g_business_refusal_false_no_error(tmp_path: Path) -> None:
-    cases = [
-        (
-            "create_ticket",
-            {"summary": "ok", "category": "bad", "priority": "low"},
-        ),
-        (
-            "issue_refund",
-            {"order_id": "QB-1001", "sku": "F-102", "reason": "damaged"},
-        ),
+    from langgraph.types import Command
+
+    from copilot.agent import build_agent
+
+    content, store, _, _, log_path, _ = _run_agent_tool(
+        tmp_path / "case-0",
+        "create_ticket",
+        {"summary": "ok", "category": "bad", "priority": "low"},
+    )
+    assert json.loads(content)["ok"] is False
+    events = _events(log_path)
+    calls = [
+        event for event in events if event.get("event") == "tool_call"
     ]
-    for index, (tool_name, args) in enumerate(cases):
-        sub_path = tmp_path / f"case-{index}"
-        content, store, _, _, log_path, _ = _run_agent_tool(
-            sub_path, tool_name, args
-        )
-        assert json.loads(content)["ok"] is False
-        events = _events(log_path)
-        calls = [
-            event for event in events if event.get("event") == "tool_call"
+    assert len(calls) == 1
+    assert calls[0]["tool"] == "create_ticket"
+    assert calls[0]["ok"] is False
+    assert calls[0]["ms"] >= 0
+    assert not any(event.get("event") == "error" for event in events)
+    assert not any(
+        event.get("event") == "approval" for event in events
+    )
+    assert store.list_tickets() == []
+
+    refund_store = _store()
+    refund_model = FakeChatModel(
+        responses=[
+            _tool_call(
+                "issue_refund",
+                {"order_id": "QB-1005", "sku": "G-202", "reason": "damaged"},
+            ),
+            "Done.",
         ]
-        assert len(calls) == 1
-        assert calls[0]["ok"] is False
-        assert calls[0]["ms"] >= 0
-        assert not any(
-            event.get("event") == "error" for event in events
-        )
-        assert not any(
-            event.get("event") == "approval" for event in events
-        )
-        if tool_name == "create_ticket":
-            assert store.list_tickets() == []
-        else:
-            assert store.list_refunds() == []
+    )
+    refund_log = tmp_path / "case-1" / "copilot.jsonl"
+    refund_agent = build_agent(
+        refund_model, refund_store, log_path=refund_log
+    )
+    config = {"configurable": {"thread_id": "t1"}}
+    first = refund_agent.invoke(
+        {"messages": [{"role": "user", "content": "run tool"}]},
+        config=config,
+    )
+    final = refund_agent.invoke(
+        Command(resume={"decisions": [{"type": "approve"}]})
+        if first.get("__interrupt__")
+        else {"messages": []},
+        config=config,
+    )
+    tool_messages = [
+        message
+        for message in final["messages"]
+        if getattr(message, "type", "") == "tool"
+    ]
+    assert json.loads(tool_messages[-1].content)["ok"] is False
+    events = _events(refund_log)
+    calls = [
+        event for event in events if event.get("event") == "tool_call"
+    ]
+    assert len(calls) == 1
+    assert calls[0]["tool"] == "issue_refund"
+    assert calls[0]["ok"] is False
+    assert calls[0]["ms"] >= 0
+    assert not any(event.get("event") == "error" for event in events)
+    assert any(
+        event.get("event") == "approval"
+        and event.get("decision") == "approve"
+        for event in events
+    )
+    assert refund_store.list_refunds() == []
 
 
 def test_l3_i_one_message_in_and_out_per_turn(tmp_path: Path) -> None:

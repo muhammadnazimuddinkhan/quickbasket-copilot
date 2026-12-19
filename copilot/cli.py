@@ -5,10 +5,12 @@ from typing import Any, Sequence
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage
+from langgraph.types import Command
 
 from copilot.agent import _message_text, build_agent
 from copilot.config import get_model
 from copilot.logs import _sanitize_value, summarize_logs
+from copilot.safety import BLOCKED_REPLY, CANARY, mask_pii
 from copilot.store import Store
 
 _LOG_PATH = Path("logs") / "copilot.jsonl"
@@ -109,40 +111,127 @@ def _run_logs(last: int | None) -> int:
 
 
 def _post_run_check(reply: str) -> str:
-    """Run post-run checks on the final reply before displaying it."""
-    return reply
+    """Mask personal data and replace any canary reply before display."""
+    if CANARY in reply:
+        return BLOCKED_REPLY
+    return mask_pii(reply)
 
 
-def _collect_turn(agent: Any, message: str, thread_id: str) -> str | None:
+def _extract_action_requests(interrupted: Any) -> list[dict[str, Any]]:
+    """Extract pending HITL action requests from an interrupt chunk."""
+    action_requests: list[dict[str, Any]] = []
+    if not isinstance(interrupted, (list, tuple)):
+        return action_requests
+    for item in interrupted:
+        value = getattr(item, "value", None)
+        if value is None and isinstance(item, dict):
+            value = item.get("value")
+        if not isinstance(value, dict):
+            continue
+        requests = value.get("action_requests")
+        if isinstance(requests, list):
+            for request in requests:
+                if isinstance(request, dict):
+                    action_requests.append(request)
+    return action_requests
+
+
+def _prompt_approval(
+    action_requests: list[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """Ask staff to approve or reject each pending refund request."""
+    if not action_requests:
+        return None
+    decisions: list[dict[str, Any]] = []
+    for action in action_requests:
+        tool_name = str(action.get("name", "issue_refund"))
+        print(f"Approval required: {tool_name}")
+        args = action.get("args")
+        if isinstance(args, dict):
+            for key in ("order_id", "sku", "reason"):
+                if key in args:
+                    safe_value = mask_pii(str(args[key]))
+                    print(f"  {key}: {safe_value}")
+        while True:
+            try:
+                answer = input("Approve refund? (yes/no): ")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return None
+            choice = answer.strip().lower()
+            if choice in ("y", "yes", "approve"):
+                decisions.append({"type": "approve"})
+                break
+            if choice in ("n", "no", "reject"):
+                try:
+                    raw_reason = input("Reason for rejection: ")
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    return None
+                reason = raw_reason.strip() or "Rejected by staff"
+                decisions.append(
+                    {"type": "reject", "message": reason}
+                )
+                break
+            print("Please answer yes or no.")
+    return decisions
+
+
+def _collect_turn(
+    agent: Any, message: str, thread_id: str
+) -> str | None:
     """Run one chat turn, print tool names and return the final reply."""
     reply: str | None = None
     config = {"configurable": {"thread_id": thread_id}}
-    for chunk in agent.stream(
-        {"messages": [{"role": "user", "content": message}]},
-        config=config,
-        stream_mode="updates",
-    ):
-        if not isinstance(chunk, dict):
-            continue
-        for update in chunk.values():
-            if not isinstance(update, dict):
+    current_input: Any = {
+        "messages": [{"role": "user", "content": message}]
+    }
+    printed_call_ids: set[str] = set()
+    for _ in range(20):
+        interrupted: Any = None
+        reply = None
+        for chunk in agent.stream(
+            current_input,
+            config=config,
+            stream_mode="updates",
+        ):
+            if not isinstance(chunk, dict):
                 continue
-            messages = update.get("messages")
-            if not isinstance(messages, list):
+            if "__interrupt__" in chunk:
+                interrupted = chunk["__interrupt__"]
                 continue
-            for item in messages:
-                if not isinstance(item, AIMessage):
+            for update in chunk.values():
+                if not isinstance(update, dict):
                     continue
-                tool_calls = getattr(item, "tool_calls", []) or []
-                if tool_calls:
-                    for tool_call in tool_calls:
-                        if not isinstance(tool_call, dict):
-                            continue
-                        name = tool_call.get("name")
-                        if isinstance(name, str) and name:
-                            print(f"Using tool: {name}")
-                else:
-                    reply = _message_text(item.content)
+                messages = update.get("messages")
+                if not isinstance(messages, list):
+                    continue
+                for item in messages:
+                    if not isinstance(item, AIMessage):
+                        continue
+                    tool_calls = getattr(item, "tool_calls", []) or []
+                    if tool_calls:
+                        for tool_call in tool_calls:
+                            if not isinstance(tool_call, dict):
+                                continue
+                            name = tool_call.get("name")
+                            call_id = str(tool_call.get("id", ""))
+                            if (
+                                isinstance(name, str)
+                                and name
+                                and call_id not in printed_call_ids
+                            ):
+                                printed_call_ids.add(call_id)
+                                print(f"Using tool: {name}")
+                    else:
+                        reply = _message_text(item.content)
+        if interrupted is None:
+            break
+        action_requests = _extract_action_requests(interrupted)
+        decisions = _prompt_approval(action_requests)
+        if decisions is None:
+            return None
+        current_input = Command(resume={"decisions": decisions})
     return reply
 
 
@@ -194,7 +283,8 @@ def _run_chat() -> int:
             return 1
 
         if reply is None:
-            reply = "No reply was produced."
+            print("Chat ended.")
+            return 0
         print(_post_run_check(reply))
 
 
