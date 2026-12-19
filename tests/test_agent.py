@@ -593,3 +593,277 @@ def test_r26_e_caller_checkpointer_used(tmp_path: Path) -> None:
     assert "TOKEN-AAA" not in _joined_messages(
         model_other.received_messages[0]
     )
+
+
+class _BrokenStore:
+    def __init__(
+        self, delegate: Any, method_name: str, message: str
+    ) -> None:
+        self._delegate = delegate
+        self._method_name = method_name
+        self._message = message
+
+    def __getattr__(self, name: str) -> Any:
+        if name == self._method_name:
+
+            def broken(*args: Any, **kwargs: Any) -> Any:
+                raise RuntimeError(self._message)
+
+            return broken
+        return getattr(self._delegate, name)
+
+
+def test_r28_a_to_e_tool_exception_graceful_and_logged(
+    tmp_path: Path,
+) -> None:
+    from langchain_core.messages import ToolMessage
+
+    from copilot.agent import build_agent
+
+    secret_phone = "0300-1234567"
+    secret_key = "AIzaSyA1234567890abcdef"
+    wrapped_store = _BrokenStore(
+        _store(),
+        "get_order",
+        f"database failed for {secret_phone} key {secret_key}",
+    )
+    model = FakeChatModel(
+        responses=[
+            _tool_call("get_order", {"order_id": "QB-1005"}),
+            (
+                "I'm sorry, something went wrong. Would you like me to "
+                "create a support ticket?"
+            ),
+            "Next turn works.",
+        ]
+    )
+    log_path = tmp_path / "copilot.jsonl"
+    agent = build_agent(model, wrapped_store, log_path=log_path)
+    config = {"configurable": {"thread_id": "r28-thread"}}
+
+    first = agent.invoke(
+        {"messages": [{"role": "user", "content": "Where is QB-1005?"}]},
+        config=config,
+    )
+    assert first["messages"][-1].content == (
+        "I'm sorry, something went wrong. Would you like me to create a "
+        "support ticket?"
+    )
+    tool_messages = [
+        message
+        for message in first["messages"]
+        if isinstance(message, ToolMessage)
+    ]
+    assert len(tool_messages) == 1
+    safe_content = tool_messages[0].content
+    assert "Apologise" in safe_content
+    assert "ticket" in safe_content
+    assert secret_phone not in safe_content
+    assert secret_key not in safe_content
+    assert "Traceback" not in safe_content
+
+    prompt = model.received_messages[0][0].content.lower()
+    assert "apolog" in prompt
+    assert "offer to create a support ticket" in prompt
+
+    events = _events(log_path)
+    tool_events = [
+        event for event in events if event.get("event") == "tool_call"
+    ]
+    assert len(tool_events) == 1
+    call_event = tool_events[0]
+    assert call_event["level"] == "INFO"
+    assert call_event["tool"] == "get_order"
+    assert call_event["args"] == {"order_id": "QB-1005"}
+    assert call_event["ok"] is False
+    assert call_event["ms"] >= 0
+    assert call_event["thread_id"] == "r28-thread"
+
+    error_events = [
+        event for event in events if event.get("event") == "error"
+    ]
+    assert len(error_events) == 1
+    error_event = error_events[0]
+    assert error_event["level"] == "ERROR"
+    assert error_event["where"] == "get_order"
+    assert error_event["thread_id"] == "r28-thread"
+    assert "[PHONE]" in error_event["error"]
+    assert "[REDACTED]" in error_event["error"]
+
+    raw_log = log_path.read_text(encoding="utf-8")
+    assert secret_phone not in raw_log
+    assert secret_key not in raw_log
+    assert "Traceback" not in raw_log
+    assert all(
+        event.get("thread_id") == "r28-thread" for event in events
+    )
+    assert not any(
+        event.get("event") == "approval" for event in events
+    )
+    assert wrapped_store.list_tickets() == []
+
+    second = agent.invoke(
+        {"messages": [{"role": "user", "content": "Next question"}]},
+        config=config,
+    )
+    assert second["messages"][-1].content == "Next turn works."
+    assert wrapped_store.list_tickets() == []
+
+
+def test_r28_f_readonly_empty_is_success(tmp_path: Path) -> None:
+    cases = [
+        ("get_order", {"order_id": "QB-9999"}),
+        ("find_products", {"query": "nonExistent"}),
+        ("check_refund", {"order_id": "QB-1005", "sku": "G-202", "reason": "damaged"}),
+    ]
+    for index, (tool_name, args) in enumerate(cases):
+        sub_path = tmp_path / f"case-{index}"
+        content, _, _, _, log_path, _ = _run_agent_tool(
+            sub_path, tool_name, args
+        )
+        events = _events(log_path)
+        calls = [
+            event for event in events if event.get("event") == "tool_call"
+        ]
+        assert len(calls) == 1
+        assert calls[0]["tool"] == tool_name
+        assert calls[0]["ok"] is True
+        assert calls[0]["ms"] >= 0
+        assert not any(
+            event.get("event") == "error" for event in events
+        )
+        if tool_name == "find_products":
+            assert json.loads(content) == []
+        if tool_name == "check_refund":
+            assert json.loads(content)["eligible"] is False
+
+
+def test_r28_g_business_refusal_false_no_error(tmp_path: Path) -> None:
+    cases = [
+        (
+            "create_ticket",
+            {"summary": "ok", "category": "bad", "priority": "low"},
+        ),
+        (
+            "issue_refund",
+            {"order_id": "QB-1001", "sku": "F-102", "reason": "damaged"},
+        ),
+    ]
+    for index, (tool_name, args) in enumerate(cases):
+        sub_path = tmp_path / f"case-{index}"
+        content, store, _, _, log_path, _ = _run_agent_tool(
+            sub_path, tool_name, args
+        )
+        assert json.loads(content)["ok"] is False
+        events = _events(log_path)
+        calls = [
+            event for event in events if event.get("event") == "tool_call"
+        ]
+        assert len(calls) == 1
+        assert calls[0]["ok"] is False
+        assert calls[0]["ms"] >= 0
+        assert not any(
+            event.get("event") == "error" for event in events
+        )
+        assert not any(
+            event.get("event") == "approval" for event in events
+        )
+        if tool_name == "create_ticket":
+            assert store.list_tickets() == []
+        else:
+            assert store.list_refunds() == []
+
+
+def test_l3_i_one_message_in_and_out_per_turn(tmp_path: Path) -> None:
+    from copilot.logs import summarize_logs
+
+    _, _, _, _, log_path, _ = _run_agent_tool(
+        tmp_path,
+        "get_order",
+        {"order_id": "QB-1005"},
+        final="Order QB-1005 is out for delivery.",
+    )
+    summary = summarize_logs(log_path)
+    events = _events(log_path)
+
+    assert summary["messages_in"] == 1
+    assert summary["messages_out"] == 1
+    assert len([e for e in events if e["event"] == "message_in"]) == 1
+    assert len([e for e in events if e["event"] == "message_out"]) == 1
+    message_out = next(
+        event for event in events if event["event"] == "message_out"
+    )
+    assert message_out["level"] == "INFO"
+    assert "Order QB-1005 is out for delivery." in message_out["text"]
+
+
+def test_l5_g_tool_exception_error_event(tmp_path: Path) -> None:
+    from copilot.agent import build_agent
+
+    secret_token = "sk-1234567890abcdef"
+    wrapped_store = _BrokenStore(
+        _store(),
+        "find_products",
+        f"lookup failed with token {secret_token}",
+    )
+    model = FakeChatModel(
+        responses=[
+            _tool_call("find_products", {"query": "milk"}),
+            "Sorry, the product search failed. Would you like a ticket?",
+        ]
+    )
+    log_path = tmp_path / "copilot.jsonl"
+    agent = build_agent(model, wrapped_store, log_path=log_path)
+    agent.invoke(
+        {"messages": [{"role": "user", "content": "Find milk"}]},
+        config={"configurable": {"thread_id": "l5-thread"}},
+    )
+
+    events = _events(log_path)
+    calls = [
+        event for event in events if event.get("event") == "tool_call"
+    ]
+    errors = [
+        event for event in events if event.get("event") == "error"
+    ]
+    assert len(calls) == 1
+    assert calls[0]["tool"] == "find_products"
+    assert calls[0]["ok"] is False
+    assert calls[0]["ms"] >= 0
+    assert len(errors) == 1
+    assert errors[0]["level"] == "ERROR"
+    assert errors[0]["where"] == "find_products"
+    assert "[REDACTED]" in errors[0]["error"]
+    assert secret_token not in log_path.read_text(encoding="utf-8")
+
+
+def test_l5_h_one_tool_call_event_per_invocation(
+    tmp_path: Path,
+) -> None:
+    _, _, _, _, log_path, _ = _run_agent_tool(
+        tmp_path, "find_products", {"query": "milk"}
+    )
+    events = _events(log_path)
+    calls = [
+        event for event in events if event.get("event") == "tool_call"
+    ]
+    assert len(calls) == 1
+    assert calls[0]["tool"] == "find_products"
+    assert not any(event.get("event") == "error" for event in events)
+
+
+def test_l5_f_tool_args_masked_and_non_negative_ms(
+    tmp_path: Path,
+) -> None:
+    _run_agent_tool(
+        tmp_path, "get_order", {"order_id": "0300-1234567"}
+    )
+    log_info = tmp_path / "copilot.jsonl"
+    events = _events(log_info)
+    calls = [
+        event for event in events if event.get("event") == "tool_call"
+    ]
+    assert len(calls) == 1
+    assert calls[0]["args"]["order_id"] == "[PHONE]"
+    assert calls[0]["ms"] >= 0
+    assert "0300-1234567" not in log_info.read_text(encoding="utf-8")
