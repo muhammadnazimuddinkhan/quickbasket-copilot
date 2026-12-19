@@ -350,6 +350,28 @@ def test_l4_c_secret_redacted(tmp_path: Path) -> None:
     assert "[REDACTED]" in raw
 
 
+def test_l4_c_secret_assignment_redacted(tmp_path: Path) -> None:
+    from copilot.logs import log_event
+
+    log_path = tmp_path / "copilot.jsonl"
+    event = log_event(
+        log_path,
+        "error",
+        where="chat",
+        error=(
+            "request failed api_key=plainSecret123 "
+            "token: abcdef987654 password=hunter2"
+        ),
+        thread_id="t1",
+    )
+
+    raw = json.dumps(event)
+    assert "plainSecret123" not in raw
+    assert "abcdef987654" not in raw
+    assert "hunter2" not in raw
+    assert raw.count("[REDACTED]") >= 3
+
+
 def test_l4_d_message_truncation_boundaries(tmp_path: Path) -> None:
     from copilot.logs import log_event
 

@@ -34,6 +34,12 @@ _SECRET_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"ghp_[A-Za-z0-9]{20,}"),
     re.compile(r"Bearer\s+[A-Za-z0-9._\-]+", re.IGNORECASE),
 )
+_SECRET_ASSIGNMENT_PATTERN = re.compile(
+    r"(?i)\b("
+    r"api[_-]?key|apikey|access[_-]?token|token|secret|password|passwd|"
+    r"authorization"
+    r")\s*[:=]\s*[^\s,;\"'}]+"
+)
 _SUMMARY_KEYS: tuple[str, ...] = (
     "messages_in",
     "messages_out",
@@ -48,7 +54,9 @@ _SUMMARY_KEYS: tuple[str, ...] = (
 
 def _redact_secrets(text: str) -> str:
     """Replace credential-like values in text with a safe marker."""
-    redacted = text
+    redacted = _SECRET_ASSIGNMENT_PATTERN.sub(
+        lambda match: f"{match.group(1)}=[REDACTED]", text
+    )
     for pattern in _SECRET_VALUE_PATTERNS:
         redacted = pattern.sub(_REDACTED, redacted)
     return redacted
