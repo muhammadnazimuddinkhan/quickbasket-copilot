@@ -1,7 +1,7 @@
 # Spec: Support Chat Agent and Logs
 
 - Feature: 02 Agent and Logs
-- Status: Checked
+- Status: Done
 <!-- Draft = being written. Checked = checked against the brief. Done = merged. -->
 
 > A spec says WHAT and WHY. Do not write code, file names or libraries here.
@@ -287,3 +287,4 @@ The rows marked "Student-approved decision" are implementation decisions confirm
 
 - v1 (2026-12-18): first version for Feature 2 covering R24-R29 and L1-L8, with the approved fail-closed Feature 2 refund boundary, staged logging for Feature 3 events, exact tool and log contracts, fixture-based acceptance criteria, truncation and summary boundaries, and the pending Feature 3 integration clearly recorded.
 - v2 (2026-12-19): verified all R24-R29 and L1-L8 rules and acceptance criteria against AGENTS.md, CLIENT-BRIEF.md and TECH-REQUIREMENTS.md and the specification template; resolved the two outstanding §7 questions as student-approved implementation decisions (offer a ticket on tool failure without automatic creation; skip malformed JSONL safely without exposing raw content); status changed from Draft to Checked.
+- v3 (2026-12-19): changed status from Checked to Done after PR #3 (Feature 02: Support chat agent and logs) was merged into main via merge commit 03f8bebceb4315cf38a741190d01a1ddcf8aed71; all 17 implementation tasks and the full offline suite (202 passed) were verified on main before this documentation update.
