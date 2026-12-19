@@ -428,3 +428,168 @@ def test_r29_a_to_e_model_injection_and_no_hardcoding(
     with pytest.raises(ValueError) as error:
         config.get_model()
     assert "missing" in str(error.value).lower()
+
+def _joined_messages(messages: list[Any]) -> str:
+    parts: list[str] = []
+    for message in messages:
+        content = getattr(message, "content", message)
+        parts.append(content if isinstance(content, str) else str(content))
+    return "\n".join(parts)
+
+
+def test_r26_a_same_thread_memory(tmp_path: Path) -> None:
+    from copilot.agent import build_agent
+
+    store = _store()
+    model = FakeChatModel(
+        responses=[
+            _tool_call("get_order", {"order_id": "qb1005"}),
+            "Order QB-1005 is out for delivery.",
+            "It had G-202 and F-101.",
+        ]
+    )
+    agent = build_agent(
+        model, store, log_path=tmp_path / "copilot.jsonl"
+    )
+    config = {"configurable": {"thread_id": "thread-A"}}
+
+    agent.invoke(
+        {"messages": [{"role": "user", "content": "Where is qb1005?"}]},
+        config=config,
+    )
+    result = agent.invoke(
+        {"messages": [{"role": "user", "content": "And what was in it?"}]},
+        config=config,
+    )
+
+    assert result["messages"][-1].content == "It had G-202 and F-101."
+    assert len(model.received_messages) == 3
+    follow_up = _joined_messages(model.received_messages[-1])
+    assert "And what was in it?" in follow_up
+    assert "G-202" in follow_up
+    assert "F-101" in follow_up
+    assert "QB-1005" in follow_up
+
+
+def test_r26_b_thread_isolation(tmp_path: Path) -> None:
+    from copilot.agent import build_agent
+
+    model = FakeChatModel(responses=["answer for A", "answer for B"])
+    agent = build_agent(
+        model, _store(), log_path=tmp_path / "copilot.jsonl"
+    )
+
+    agent.invoke(
+        {"messages": [{"role": "user", "content": "ALPHA-ONLY-MESSAGE"}]},
+        config={"configurable": {"thread_id": "thread-A"}},
+    )
+    result = agent.invoke(
+        {"messages": [{"role": "user", "content": "BETA-MESSAGE"}]},
+        config={"configurable": {"thread_id": "thread-B"}},
+    )
+
+    assert result["messages"][-1].content == "answer for B"
+    first_call = _joined_messages(model.received_messages[0])
+    second_call = _joined_messages(model.received_messages[1])
+    assert "ALPHA-ONLY-MESSAGE" in first_call
+    assert "ALPHA-ONLY-MESSAGE" not in second_call
+    assert "BETA-MESSAGE" in second_call
+
+
+def test_r26_d_two_instances_isolated(tmp_path: Path) -> None:
+    from copilot.agent import build_agent
+
+    store_one = _store()
+    store_two = _store()
+    model_one = FakeChatModel(
+        responses=[
+            _tool_call(
+                "create_ticket",
+                {
+                    "summary": "First instance issue",
+                    "category": "other",
+                    "priority": "low",
+                },
+            ),
+            "Ticket T-0001 created.",
+        ]
+    )
+    model_two = FakeChatModel(responses=["Hello from second instance."])
+    agent_one = build_agent(
+        model_one, store_one, log_path=tmp_path / "one.jsonl"
+    )
+    agent_two = build_agent(
+        model_two, store_two, log_path=tmp_path / "two.jsonl"
+    )
+
+    agent_one.invoke(
+        {"messages": [{"role": "user", "content": "AGENT-ONE-ONLY"}]},
+        config={"configurable": {"thread_id": "shared"}},
+    )
+    result_two = agent_two.invoke(
+        {"messages": [{"role": "user", "content": "Hello two"}]},
+        config={"configurable": {"thread_id": "shared"}},
+    )
+
+    assert len(store_one.list_tickets()) == 1
+    assert store_two.list_tickets() == []
+    assert result_two["messages"][-1].content == "Hello from second instance."
+    second_call = _joined_messages(model_two.received_messages[0])
+    assert "AGENT-ONE-ONLY" not in second_call
+    assert "First instance issue" not in second_call
+
+
+def test_r26_e_caller_checkpointer_used(tmp_path: Path) -> None:
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from copilot.agent import build_agent
+
+    checkpointer_one = InMemorySaver()
+    checkpointer_two = InMemorySaver()
+    store = _store()
+
+    model_one = FakeChatModel(responses=["noted", "again"])
+    agent_one = build_agent(
+        model_one,
+        store,
+        checkpointer=checkpointer_one,
+        log_path=tmp_path / "one.jsonl",
+    )
+    config = {"configurable": {"thread_id": "shared-thread"}}
+    agent_one.invoke(
+        {"messages": [{"role": "user", "content": "Remember TOKEN-AAA"}]},
+        config=config,
+    )
+    agent_one.invoke(
+        {"messages": [{"role": "user", "content": "What did I say?"}]},
+        config=config,
+    )
+    assert "TOKEN-AAA" in _joined_messages(model_one.received_messages[1])
+
+    model_same = FakeChatModel(responses=["continued"])
+    agent_same = build_agent(
+        model_same,
+        store,
+        checkpointer=checkpointer_one,
+        log_path=tmp_path / "same.jsonl",
+    )
+    agent_same.invoke(
+        {"messages": [{"role": "user", "content": "Continue"}]},
+        config=config,
+    )
+    assert "TOKEN-AAA" in _joined_messages(model_same.received_messages[0])
+
+    model_other = FakeChatModel(responses=["fresh"])
+    agent_other = build_agent(
+        model_other,
+        store,
+        checkpointer=checkpointer_two,
+        log_path=tmp_path / "other.jsonl",
+    )
+    agent_other.invoke(
+        {"messages": [{"role": "user", "content": "Hello"}]},
+        config=config,
+    )
+    assert "TOKEN-AAA" not in _joined_messages(
+        model_other.received_messages[0]
+    )
