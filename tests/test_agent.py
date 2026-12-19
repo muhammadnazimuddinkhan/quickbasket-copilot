@@ -867,3 +867,240 @@ def test_l5_f_tool_args_masked_and_non_negative_ms(
     assert calls[0]["args"]["order_id"] == "[PHONE]"
     assert calls[0]["ms"] >= 0
     assert "0300-1234567" not in log_info.read_text(encoding="utf-8")
+
+
+def _run_chat_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    responses: list[Any],
+    inputs: list[str],
+    store: Any = None,
+) -> tuple[int, Any, Path]:
+    import builtins
+
+    import copilot.cli as cli
+
+    model = FakeChatModel(responses=responses)
+    active_store = store if store is not None else _store()
+    monkeypatch.setattr(cli, "get_model", lambda: model)
+    monkeypatch.setattr(cli, "Store", lambda: active_store)
+    log_path = tmp_path / "copilot.jsonl"
+    monkeypatch.setattr(cli, "_LOG_PATH", log_path)
+    iterator = iter(inputs)
+
+    def fake_input(prompt: str = "") -> str:
+        del prompt
+        try:
+            return next(iterator)
+        except StopIteration as error:
+            raise EOFError from error
+
+    monkeypatch.setattr(builtins, "input", fake_input)
+    code = cli.main(["chat"])
+    return code, model, log_path
+
+
+def test_r27_a_to_e_cli_chat_reply_progress_post_check(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import copilot.cli as cli
+    from langchain_core.messages import AIMessage
+
+    calls: list[str] = []
+
+    def check(reply: str) -> str:
+        calls.append(reply)
+        return "CHECKED: " + reply
+
+    monkeypatch.setattr(cli, "_post_run_check", check)
+    intermediate = AIMessage(
+        content="HIDDEN-INTERMEDIATE",
+        tool_calls=[
+            {
+                "name": "get_order",
+                "args": {"order_id": "QB-1005"},
+                "id": "call_1",
+                "type": "tool_call",
+            }
+        ],
+    )
+    code, model, _ = _run_chat_cli(
+        monkeypatch,
+        tmp_path,
+        responses=[
+            intermediate,
+            "Order QB-1005 is out for delivery.",
+        ],
+        inputs=["where is qb1005?", "exit"],
+    )
+    output = capsys.readouterr().out
+
+    assert code == 0
+    assert calls == ["Order QB-1005 is out for delivery."]
+    assert "CHECKED: Order QB-1005 is out for delivery." in output
+    assert output.count("Order QB-1005 is out for delivery.") == 1
+    assert "Using tool: get_order" in output
+    assert output.index("Using tool: get_order") < output.index(
+        "Order QB-1005 is out for delivery."
+    )
+    assert "HIDDEN-INTERMEDIATE" not in output
+    assert "Hina Baig" not in output
+    assert "3270" not in output
+    assert "Traceback" not in output
+    assert len(model.received_messages) == 2
+
+
+def test_r27_f_g_i_new_exit_empty_and_urdu(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    urdu_reply = "آپ کا آرڈر راستے میں ہے۔"
+    code, model, log_path = _run_chat_cli(
+        monkeypatch,
+        tmp_path,
+        responses=["First reply", urdu_reply],
+        inputs=[
+            "",
+            "   ",
+            "first question",
+            "new",
+            "second question",
+            "exit",
+        ],
+    )
+    output = capsys.readouterr().out
+
+    assert code == 0
+    assert "First reply" in output
+    assert urdu_reply in output
+    assert "Traceback" not in output
+    assert len(model.received_messages) == 2
+    assert "first question" in _joined_messages(
+        model.received_messages[0]
+    )
+    assert "first question" not in _joined_messages(
+        model.received_messages[1]
+    )
+    assert "second question" in _joined_messages(
+        model.received_messages[1]
+    )
+    events = _events(log_path)
+    message_in_threads = [
+        event["thread_id"]
+        for event in events
+        if event.get("event") == "message_in"
+    ]
+    assert len(message_in_threads) == 2
+    assert message_in_threads[0] != message_in_threads[1]
+
+
+def test_r27_h_eof_and_interrupt_end_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import builtins
+
+    import copilot.cli as cli
+
+    model = FakeChatModel(responses=["never used"])
+    monkeypatch.setattr(cli, "get_model", lambda: model)
+    monkeypatch.setattr(cli, "Store", lambda: _store())
+    monkeypatch.setattr(cli, "_LOG_PATH", tmp_path / "copilot.jsonl")
+
+    def raise_eof(prompt: str = "") -> str:
+        del prompt
+        raise EOFError
+
+    monkeypatch.setattr(builtins, "input", raise_eof)
+    eof_code = cli.main(["chat"])
+    eof_output = capsys.readouterr().out
+    assert eof_code == 0
+    assert "Traceback" not in eof_output
+
+    def raise_interrupt(prompt: str = "") -> str:
+        del prompt
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(builtins, "input", raise_interrupt)
+    interrupt_code = cli.main(["chat"])
+    interrupt_output = capsys.readouterr().out
+    assert interrupt_code == 0
+    assert "Traceback" not in interrupt_output
+    assert model.received_messages == []
+
+
+def test_r26_c_and_f_new_chat_fresh_history_keeps_store(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    store = _store()
+    code, model, log_path = _run_chat_cli(
+        monkeypatch,
+        tmp_path,
+        responses=[
+            _tool_call(
+                "create_ticket",
+                {
+                    "summary": "Earlier issue",
+                    "category": "complaint",
+                    "priority": "normal",
+                },
+            ),
+            "Ticket T-0001 created.",
+            "Fresh reply.",
+        ],
+        inputs=["create a ticket please", "new", "hello again", "exit"],
+        store=store,
+    )
+
+    assert code == 0
+    assert [ticket["ticket_id"] for ticket in store.list_tickets()] == [
+        "T-0001"
+    ]
+    fresh_call = _joined_messages(model.received_messages[-1])
+    assert "create a ticket please" not in fresh_call
+    assert "Earlier issue" not in fresh_call
+    assert "hello again" in fresh_call
+    events = _events(log_path)
+    threads = {
+        event["thread_id"]
+        for event in events
+        if event.get("event") == "message_in"
+    }
+    assert len(threads) == 2
+
+
+def test_r29_d_missing_config_chat_stops_clearly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import builtins
+
+    import copilot.cli as cli
+
+    def missing_model() -> Any:
+        raise ValueError("GOOGLE_API_KEY is missing. Check your .env file.")
+
+    def unexpected_store() -> Any:
+        raise AssertionError("store must not be built when config is missing")
+
+    def unexpected_input(prompt: str = "") -> str:
+        del prompt
+        raise AssertionError("input must not be read when config is missing")
+
+    monkeypatch.setattr(cli, "get_model", missing_model)
+    monkeypatch.setattr(cli, "Store", unexpected_store)
+    monkeypatch.setattr(cli, "_LOG_PATH", tmp_path / "copilot.jsonl")
+    monkeypatch.setattr(builtins, "input", unexpected_input)
+
+    code = cli.main(["chat"])
+    output = capsys.readouterr().out
+
+    assert code != 0
+    assert "GOOGLE_API_KEY is missing" in output
+    assert "Traceback" not in output

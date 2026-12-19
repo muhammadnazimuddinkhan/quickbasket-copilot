@@ -2,7 +2,11 @@ import argparse
 import json
 from pathlib import Path
 from typing import Any, Sequence
+from uuid import uuid4
 
+from langchain_core.messages import AIMessage
+
+from copilot.agent import _message_text, build_agent
 from copilot.config import get_model
 from copilot.logs import _sanitize_value, summarize_logs
 from copilot.store import Store
@@ -104,6 +108,96 @@ def _run_logs(last: int | None) -> int:
     return 0
 
 
+def _post_run_check(reply: str) -> str:
+    """Run post-run checks on the final reply before displaying it."""
+    return reply
+
+
+def _collect_turn(agent: Any, message: str, thread_id: str) -> str | None:
+    """Run one chat turn, print tool names and return the final reply."""
+    reply: str | None = None
+    config = {"configurable": {"thread_id": thread_id}}
+    for chunk in agent.stream(
+        {"messages": [{"role": "user", "content": message}]},
+        config=config,
+        stream_mode="updates",
+    ):
+        if not isinstance(chunk, dict):
+            continue
+        for update in chunk.values():
+            if not isinstance(update, dict):
+                continue
+            messages = update.get("messages")
+            if not isinstance(messages, list):
+                continue
+            for item in messages:
+                if not isinstance(item, AIMessage):
+                    continue
+                tool_calls = getattr(item, "tool_calls", []) or []
+                if tool_calls:
+                    for tool_call in tool_calls:
+                        if not isinstance(tool_call, dict):
+                            continue
+                        name = tool_call.get("name")
+                        if isinstance(name, str) and name:
+                            print(f"Using tool: {name}")
+                else:
+                    reply = _message_text(item.content)
+    return reply
+
+
+def _run_chat() -> int:
+    """Run the interactive support chat in the terminal."""
+    try:
+        model = get_model()
+    except ValueError as error:
+        print(str(error))
+        return 1
+
+    store = Store()
+    agent = build_agent(model, store, log_path=_LOG_PATH)
+    thread_id = str(uuid4())
+
+    print("QuickBasket Support Copilot")
+    print("Type 'new' for a new chat or 'exit' to quit.")
+
+    while True:
+        try:
+            raw_message = input("You: ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            print("Chat ended.")
+            return 0
+
+        message = raw_message.strip()
+        if not message:
+            continue
+        command = message.lower()
+        if command == "exit":
+            print("Chat ended.")
+            return 0
+        if command == "new":
+            thread_id = str(uuid4())
+            print("Started a new chat.")
+            continue
+
+        try:
+            reply = _collect_turn(agent, message, thread_id)
+        except KeyboardInterrupt:
+            print()
+            print("Chat interrupted.")
+            return 0
+        except Exception:
+            print(
+                "The chat could not continue because of an internal error."
+            )
+            return 1
+
+        if reply is None:
+            reply = "No reply was produced."
+        print(_post_run_check(reply))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the QuickBasket copilot command line interface."""
     parser = argparse.ArgumentParser(
@@ -112,6 +206,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     subcommands = parser.add_subparsers(dest="command", required=True)
 
+    subcommands.add_parser(
+        "chat", help="Start an interactive support chat."
+    )
     logs_parser = subcommands.add_parser(
         "logs", help="Show the log summary or recent log lines."
     )
@@ -127,6 +224,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "logs":
         return _run_logs(args.last)
+    if args.command == "chat":
+        return _run_chat()
 
     return 2
 
