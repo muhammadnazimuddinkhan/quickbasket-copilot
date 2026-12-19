@@ -1,7 +1,7 @@
 # Spec: Guardrails and Evals
 
 - Feature: 03 Guardrails and Evals
-- Status: Checked
+- Status: Done
 <!-- Draft = being written. Checked = checked against the brief. Done = merged. -->
 
 > A spec says WHAT and WHY. Do not write code, file names or libraries here.
